@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: infraredger-api
+  namespace: infraredger
+  labels:
+    app: infraredger
+    component: api
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 8000
+      protocol: TCP
+  selector:
+    app: infraredger
+    component: api

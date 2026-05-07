@@ -1,0 +1,128 @@
+"""
+apps/ssr/utils.py
+
+Centralized utility functions for the SSR module.
+Single source of truth — other modules import from here,
+NOT from their own local copies.
+"""
+
+import re
+import hashlib
+import json
+from decimal import Decimal, InvalidOperation
+from typing import Any, Optional
+
+
+def safe_decimal(value: Any) -> Optional[Decimal]:
+    """
+    Convert any value to Decimal safely.
+    Handles: None, strings with commas/currency, scientific notation,
+    junk values like 'NA', '-', 'N/A', 'null', smart quotes.
+    
+    Returns None for unparseable values (never raises).
+    """
+    if value is None:
+        return None
+
+    if isinstance(value, Decimal):
+        return value
+
+    if isinstance(value, bool):
+        return None
+
+    if isinstance(value, (int, float)):
+        try:
+            return Decimal(str(value))
+        except (InvalidOperation, ValueError):
+            return None
+
+    text = str(value).strip()
+
+    if not text:
+        return None
+
+    lower = text.lower()
+    if lower in {"na", "n/a", "-", "nil", "null", "—", "–", "''", '""'}:
+        return None
+
+    # Remove formatting artifacts
+    text = (
+        text.replace(",", "")
+        .replace("₹", "")
+        .replace("Rs.", "")
+        .replace("Rs", "")
+        .replace("USD", "")
+        .replace("INR", "")
+        .replace("\u200b", "")  # zero-width space
+        .strip()
+    )
+
+    if not text:
+        return None
+
+    # Match the first numeric pattern in the string
+    match = re.search(r"-?\d+\.?\d*(?:[eE][+-]?\d+)?", text)
+    if not match:
+        return None
+
+    try:
+        return Decimal(match.group(0))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def safe_int(value: Any) -> Optional[int]:
+    """Convert to int safely, via Decimal to avoid float precision loss."""
+    dec = safe_decimal(value)
+    if dec is not None:
+        try:
+            return int(dec)
+        except (ValueError, OverflowError):
+            return None
+    return None
+
+
+def make_hash(payload: Any) -> str:
+    """Generate a consistent SHA256 hash for any JSON-serializable payload."""
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def normalize_label(label: Any) -> str:
+    """
+    Normalize a header label for comparison.
+    Lowercase, strip punctuation, replace spaces with underscores.
+    """
+    text = str(label or "").strip().lower()
+    text = re.sub(r"[^a-z0-9\s]", " ", text)
+    text = re.sub(r"\s+", "_", text)
+    return text.strip("_")
+
+
+def make_json_safe(value: Any) -> Any:
+    """Recursively convert a value to be JSON-serializable."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (int, float, str)):
+        return value
+    if isinstance(value, set):
+        return [make_json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): make_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [make_json_safe(v) for v in value]
+    try:
+        import datetime
+        if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+            return value.isoformat()
+    except Exception:
+        pass
+    try:
+        return str(value)
+    except Exception:
+        return None

@@ -1,0 +1,194 @@
+diff --git a/backend/apps/documents/tasks.py b/backend/apps/documents/tasks.py
+--- a/backend/apps/documents/tasks.py
++++ b/backend/apps/documents/tasks.py
+@@
+ import logging
+ from celery import shared_task
++from celery.exceptions import Ignore
+ from apps.documents.models import PDFSourceDocument
+ from apps.documents.services.pdf_extraction_service import PDFExtractionService
+-from apps.documents.services.dynamic_consolidation_service import DynamicConsolidationService
++from apps.ssr.services.unified_consolidation_service import UnifiedConsolidationService
+
+ logger = logging.getLogger(__name__)
+
+
+ @shared_task(bind=True, max_retries=3)
+ def process_pdf_document(self, document_id):
+     try:
+         document = PDFSourceDocument.objects.get(id=document_id)
+         document.status = "processing"
+         document.save(update_fields=["status"])
+
+         extractor = PDFExtractionService()
+         success = extractor.extract(document)
+
+         document.refresh_from_db()
+         if not success or document.status == "failed":
+-            return
++            raise Ignore()
+
+-        consolidator = DynamicConsolidationService()
+-        consolidator.consolidate_document(document)
++        consolidator = UnifiedConsolidationService()
++        consolidator.consolidate_document(document)
+
+         document.status = "completed"
+         document.save(update_fields=["status"])
+
+     except PDFSourceDocument.DoesNotExist:
+         logger.error("Document %s not found", document_id)
+-        return
++        raise Ignore()
++    except Ignore:
++        raise
+     except Exception as e:
+-        logger.error("Document processing failed %s: %s", document_id, e)
+-        PDFSourceDocument.objects.filter(id=document_id).update(
+-            status="failed",
+-            error_message=str(e)[:2000],
+-        )
+-        raise
++        logger.error("Document processing failed %s: %s", document_id, e, exc_info=True)
++        try:
++            PDFSourceDocument.objects.filter(id=document_id).update(
++                status="failed",
++                error_message=str(e)[:2000],
++            )
++        except Exception as db_err:
++            logger.error("Failed to update document status %s: %s", document_id, db_err)
++        raise Ignore()
+@@
+ @shared_task(bind=True, max_retries=3)
+ def process_document_pipeline(self, document_id):
+     """Alias for backward compatibility."""
+-    return process_pdf_document(document_id)
++    return process_pdf_document.apply_async(args=[document_id])
+diff --git a/backend/apps/ssr/tasks/pdf_ingestion.py b/backend/apps/ssr/tasks/pdf_ingestion.py
+--- a/backend/apps/ssr/tasks/pdf_ingestion.py
++++ b/backend/apps/ssr/tasks/pdf_ingestion.py
+@@
++import os
+ import logging
+ from celery import shared_task
++from django.db import transaction
+ from django.utils import timezone
+ from apps.ssr.models import SSRSourceFile, SSRIngestionTask
+ from apps.ssr.services.pdf_extraction import PDFExtractionService
+
+ logger = logging.getLogger(__name__)
+@@
+ def process_pdf_ssr(self, source_file_id, task_id):
+     try:
+-        task = SSRIngestionTask.objects.get(id=task_id)
+-        source_file = SSRSourceFile.objects.get(id=source_file_id)
++        with transaction.atomic():
++            task = SSRIngestionTask.objects.select_for_update().get(id=task_id)
++            source_file = SSRSourceFile.objects.select_for_update().get(id=source_file_id)
+
+-        if task.tenant_id != source_file.tenant_id:
+-            raise ValueError("Tenant mismatch between task and source file")
++            if task.tenant_id != source_file.tenant_id:
++                raise ValueError("Tenant mismatch between task and source file")
+
+-        if task.status in ("completed", "processing"):
+-            return {"success": True, "skipped": True}
++            if task.status == "completed":
++                return {"success": True, "skipped": True}
+
+-        task.status = "processing"
+-        task.started_at = timezone.now()
+-        task.save(update_fields=["status", "started_at"])
++            task.status = "processing"
++            task.started_at = timezone.now()
++            task.save(update_fields=["status", "started_at"])
+
+-        source_file.upload_status = "processing"
+-        source_file.save(update_fields=["upload_status"])
++            source_file.upload_status = "processing"
++            source_file.save(update_fields=["upload_status"])
+
+         extraction_service = PDFExtractionService()
+-        result = extraction_service.process_pdf(
+-            source_file.original_file.path,
++
++        file_field = getattr(source_file, "file_path", None) or getattr(source_file, "original_file", None)
++        if not file_field:
++            raise FileNotFoundError("No PDF FileField found on SSRSourceFile")
++
++        file_path = file_field.path if hasattr(file_field, "path") else str(file_field)
++        if not os.path.exists(file_path):
++            raise FileNotFoundError(f"PDF file not found: {file_path}")
++
++        result = extraction_service.process_pdf(
++            file_path,
+             source_file.tenant_id,
+             source_file_id,
+         )
+
+-        task.status = "completed" if result["success"] else "failed"
+-        task.completed_at = timezone.now()
+-        task.result_summary = result
+-        task.save(update_fields=["status", "completed_at", "result_summary"])
++        with transaction.atomic():
++            task = SSRIngestionTask.objects.select_for_update().filter(id=task_id).first()
++            source_file = SSRSourceFile.objects.select_for_update().filter(id=source_file_id).first()
+
+-        source_file.total_pages = result.get("total_pages")
+-        source_file.has_ocr = result.get("used_ocr", False)
+-        source_file.ocr_confidence = result.get("average_confidence")
+-        source_file.processed_at = timezone.now()
+-        source_file.upload_status = "completed" if result["success"] else "failed"
+-        source_file.save(update_fields=[
+-            "total_pages", "has_ocr", "ocr_confidence",
+-            "processed_at", "upload_status",
+-        ])
++            if task and source_file:
++                task.status = "completed" if result.get("success") else "failed"
++                task.completed_at = timezone.now()
++                task.result_summary = result
++                task.save(update_fields=["status", "completed_at", "result_summary"])
++
++                source_file.total_pages = result.get("total_pages")
++                source_file.has_ocr = result.get("used_ocr", False)
++                source_file.ocr_confidence = result.get("average_confidence")
++                source_file.processed_at = timezone.now()
++                source_file.upload_status = "completed" if result.get("success") else "failed"
++                source_file.save(update_fields=[
++                    "total_pages", "has_ocr", "ocr_confidence",
++                    "processed_at", "upload_status",
++                ])
+@@
+         try:
+             SSRIngestionTask.objects.filter(id=task_id).update(
+                 status="failed",
+-                error_log=[{"error": str(e)[:2000]}],
++                error_log=[{"error": str(e)[:2000], "time": timezone.now().isoformat()}],
+                 completed_at=timezone.now(),
+             )
+         except Exception:
+             pass
+diff --git a/backend/apps/ssr/api/urls.py b/backend/apps/ssr/api/urls.py
+--- a/backend/apps/ssr/api/urls.py
++++ b/backend/apps/ssr/api/urls.py
+@@
+     path(
+         "staging-items/bulk-promote/",
+         SSRItemStagingViewSet.as_view({"post": "bulk_promote"}),
+         name="ssr-staging-bulk-promote",
+     ),
++    path(
++        "staging-items/bulk-review/",
++        SSRItemStagingViewSet.as_view({"post": "bulk_review"}),
++        name="ssr-staging-bulk-review",
++    ),
+     path(
+         "staging-items/review-queue/",
+         SSRItemStagingViewSet.as_view({"get": "review_queue"}),
+         name="ssr-staging-review-queue",
+     ),
++    path(
++        "staging-items/ai-reconstruct/",
++        SSRItemStagingViewSet.as_view({"post": "ai_reconstruct"}),
++        name="ssr-staging-ai-reconstruct",
++    ),

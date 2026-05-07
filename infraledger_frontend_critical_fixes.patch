@@ -1,0 +1,224 @@
+diff --git a/frontend/.env.example b/frontend/.env.example
+--- a/frontend/.env.example
++++ b/frontend/.env.example
+@@
+-# Backend API URL for Vite dev server proxy
+-# Docker:    http://localhost:8005  (default)
+-# Local:     http://localhost:8000
+-VITE_API_URL=http://localhost:8005
++# Backend API base URL.
++# Preferred by frontend/src/services/apiClient.ts
++# Docker: http://localhost:8005/api/v1
++# Local:  http://localhost:8000/api/v1
++VITE_API_BASE_URL=/api/v1
++
++# Legacy alias retained for older code; prefer VITE_API_BASE_URL.
++VITE_API_URL=http://localhost:8005
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@
+ import { Toaster } from 'react-hot-toast';
+ import { theme } from './theme';
+ import AppRoutes from './routes/AppRoutes';
+ import { useAuthStore } from './stores/authStore';
++import ErrorBoundary from './components/common/ErrorBoundary';
+@@
+         <CssBaseline />
+         <BrowserRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+-          <AppRoutes />
++          <ErrorBoundary>
++            <AppRoutes />
++          </ErrorBoundary>
+         </BrowserRouter>
+diff --git a/frontend/src/components/common/ErrorBoundary.tsx b/frontend/src/components/common/ErrorBoundary.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/common/ErrorBoundary.tsx
+@@
++import React from 'react';
++import ErrorState from './ErrorState';
++
++interface ErrorBoundaryProps {
++  children: React.ReactNode;
++}
++
++interface ErrorBoundaryState {
++  hasError: boolean;
++  error: Error | null;
++}
++
++class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
++  state: ErrorBoundaryState = {
++    hasError: false,
++    error: null,
++  };
++
++  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
++    return {
++      hasError: true,
++      error,
++    };
++  }
++
++  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
++    // Keep production UI alive while preserving useful debug information.
++    // eslint-disable-next-line no-console
++    console.error('Frontend error boundary caught an error:', error, errorInfo);
++  }
++
++  handleRetry = () => {
++    this.setState({
++      hasError: false,
++      error: null,
++    });
++  };
++
++  render() {
++    if (this.state.hasError) {
++      return (
++        <ErrorState
++          fullScreen
++          message={this.state.error?.message || 'The application crashed unexpectedly.'}
++          onRetry={this.handleRetry}
++        />
++      );
++    }
++
++    return this.props.children;
++  }
++}
++
++export default ErrorBoundary;
+diff --git a/frontend/src/components/copilot/CoPilotWidget.tsx b/frontend/src/components/copilot/CoPilotWidget.tsx
+--- a/frontend/src/components/copilot/CoPilotWidget.tsx
++++ b/frontend/src/components/copilot/CoPilotWidget.tsx
+@@
+   const [conversationId, setConversationId] = useState<number | null>(null);
+   const messagesEndRef = useRef<HTMLDivElement>(null);
+@@
+     setIsLoading(true);
+
+     try {
+-      if (!conversationId) {
++      let activeConversationId = conversationId;
++
++      if (!activeConversationId) {
+         const conv = await aiApi.createConversation('general', 'Chat Session');
++        activeConversationId = conv.id;
+         setConversationId(conv.id);
+       }
+
+-      const response = await aiApi.sendMessage(conversationId!, trimmed);
++      const response = await aiApi.sendMessage(activeConversationId, trimmed);
+
+       const assistantMessage: ChatMessage = {
+         id: `msg-${Date.now()}-resp`,
+diff --git a/frontend/src/components/layout/Sidebar.tsx b/frontend/src/components/layout/Sidebar.tsx
+--- a/frontend/src/components/layout/Sidebar.tsx
++++ b/frontend/src/components/layout/Sidebar.tsx
+@@
+ import { useUIStore } from '../../stores/uiStore';
+@@
+   const handleNavigate = (path: string) => {
+     navigate(path);
+     if (isMobile) setSidebarOpen(false);
+   };
++
++  React.useEffect(() => {
++    if (isMobile) {
++      setSidebarOpen(false);
++    }
++  }, [location.pathname, isMobile, setSidebarOpen]);
+diff --git a/frontend/src/components/layout/Topbar.tsx b/frontend/src/components/layout/Topbar.tsx
+--- a/frontend/src/components/layout/Topbar.tsx
++++ b/frontend/src/components/layout/Topbar.tsx
+@@
+-import { useNavigate, useLocation } from 'react-router-dom';
++import { Link as RouterLink, useNavigate, useLocation } from 'react-router-dom';
+@@
+-            <Link underline="hover" color="inherit" href="/dashboard" sx={{ display: 'flex', alignItems: 'center' }}>
++            <Link component={RouterLink} underline="hover" color="inherit" to="/dashboard" sx={{ display: 'flex', alignItems: 'center' }}>
+               InfraLedger
+             </Link>
+@@
+-                <Link key={to} underline="hover" color="inherit" href={to} sx={{ textTransform: 'capitalize' }}>
++                <Link key={to} component={RouterLink} underline="hover" color="inherit" to={to} sx={{ textTransform: 'capitalize' }}>
+                   {value.replace(/-/g, ' ')}
+                 </Link>
+diff --git a/frontend/src/components/ssr/ExcelWorkspace.tsx b/frontend/src/components/ssr/ExcelWorkspace.tsx
+--- a/frontend/src/components/ssr/ExcelWorkspace.tsx
++++ b/frontend/src/components/ssr/ExcelWorkspace.tsx
+@@
+ const ROW_TYPE_STYLES: Record<string, { bg: string; fontWeight: number; color: string }> = {
+@@
+ };
++
++function excelColumnName(index: number): string {
++  let name = '';
++  let n = index + 1;
++
++  while (n > 0) {
++    const rem = (n - 1) % 26;
++    name = String.fromCharCode(65 + rem) + name;
++    n = Math.floor((n - 1) / 26);
++  }
++
++  return name;
++}
+@@
+       size: 50,
+     });
+
+     for (let i = 0; i < maxCols; i++) {
+       cols.push({
+         id: `col_${i}`,
+-        header: String.fromCharCode(65 + (i % 26)) + (i >= 26 ? Math.floor(i / 26) : ''),
++        header: excelColumnName(i),
+         accessorFn: (row: ExplorerRowData) => {
+           const cell = row.cells.find(c => c.col === i);
+           return cell ? cell.value : '';
+diff --git a/frontend/src/services/apiClient.ts b/frontend/src/services/apiClient.ts
+--- a/frontend/src/services/apiClient.ts
++++ b/frontend/src/services/apiClient.ts
+@@
+-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1';
++const API_BASE_URL =
++  import.meta.env.VITE_API_BASE_URL ||
++  import.meta.env.VITE_API_URL ||
++  '/api/v1';
+@@
+ const processQueue = (error: unknown, token: string | null = null) => {
+   failedQueue.forEach((prom) => {
+     if (error) {
+       prom.reject(error);
+-    } else if (token) {
+-      prom.resolve(token);
++    } else {
++      prom.resolve(token || '');
+     }
+   });
+   failedQueue = [];
+ };
+@@
+-export function handleApiResponse<T>(data: any): T {
+-  if (data.results) return data.results as T;
+-  if (data.data !== undefined) return data.data as T;
++export function handleApiResponse<T>(data: unknown): T {
++  if (data && typeof data === 'object') {
++    const obj = data as Record<string, unknown>;
++    if ('data' in obj) return obj.data as T;
++    if ('results' in obj) return obj.results as T;
++  }
+   return data as T;
+ }
+diff --git a/frontend/src/components/ssr/PDFOriginalPanel.tsx b/frontend/src/components/ssr/PDFOriginalPanel.tsx
+--- a/frontend/src/components/ssr/PDFOriginalPanel.tsx
++++ b/frontend/src/components/ssr/PDFOriginalPanel.tsx
+@@
+ <img 
+   src={page.page_image}
+   alt={`Page ${page.page_number} original`}
++  loading="lazy"
+   style={{ maxWidth: '100%', height: 'auto', display: 'block' }}
+ />

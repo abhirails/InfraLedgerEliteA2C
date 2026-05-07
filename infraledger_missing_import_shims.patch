@@ -1,0 +1,360 @@
+diff --git a/backend/apps/core/retry.py b/backend/apps/core/retry.py
+new file mode 100644
+--- /dev/null
++++ b/backend/apps/core/retry.py
+@@
++"""
++apps/core/retry.py
++
++Small retry helpers for database deadlocks / serialization conflicts.
++
++Used by sequences, promotion, and other write-heavy services.
++"""
++
++from __future__ import annotations
++
++import functools
++import logging
++import random
++import time
++from typing import Callable, TypeVar, ParamSpec
++
++from django.db import DatabaseError, OperationalError, transaction
++
++logger = logging.getLogger(__name__)
++
++P = ParamSpec("P")
++R = TypeVar("R")
++
++
++DEADLOCK_MARKERS = (
++    "deadlock detected",
++    "could not serialize access",
++    "serialization failure",
++    "lock timeout",
++    "database is locked",
++)
++
++
++def _is_retryable_db_error(exc: BaseException) -> bool:
++    message = str(exc).lower()
++    return any(marker in message for marker in DEADLOCK_MARKERS)
++
++
++def retry_on_deadlock(
++    max_retries: int = 3,
++    base_delay: float = 0.15,
++    max_delay: float = 2.0,
++) -> Callable[[Callable[P, R]], Callable[P, R]]:
++    """
++    Retry a function when the database reports a deadlock/serialization failure.
++
++    Usage:
++        @retry_on_deadlock()
++        def next_number(...):
++            ...
++    """
++
++    def decorator(func: Callable[P, R]) -> Callable[P, R]:
++        @functools.wraps(func)
++        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
++            last_exc: BaseException | None = None
++
++            for attempt in range(max_retries + 1):
++                try:
++                    return func(*args, **kwargs)
++                except (OperationalError, DatabaseError) as exc:
++                    last_exc = exc
++                    if attempt >= max_retries or not _is_retryable_db_error(exc):
++                        raise
++
++                    delay = min(max_delay, base_delay * (2 ** attempt))
++                    delay += random.uniform(0, delay / 2)
++                    logger.warning(
++                        "Retryable DB error in %s, attempt %s/%s, retrying in %.2fs: %s",
++                        func.__name__,
++                        attempt + 1,
++                        max_retries,
++                        delay,
++                        str(exc)[:300],
++                    )
++                    # Ensure the broken transaction is closed before retry.
++                    transaction.set_rollback(False)
++                    time.sleep(delay)
++
++            assert last_exc is not None
++            raise last_exc
++
++        return wrapper
++
++    return decorator
+diff --git a/backend/apps/core/financial.py b/backend/apps/core/financial.py
+new file mode 100644
+--- /dev/null
++++ b/backend/apps/core/financial.py
+@@
++"""
++apps/core/financial.py
++
++Compatibility and convenience helpers for FinancialPolicy.
++"""
++
++from __future__ import annotations
++
++import datetime
++from decimal import Decimal
++from typing import Optional
++
++from django.db.models import Q
++
++from apps.core.models import FinancialPolicy
++
++
++def get_active_policy(
++    tenant_id: int,
++    ssr_version_id: Optional[int] = None,
++    on_date: Optional[datetime.date] = None,
++) -> Optional[FinancialPolicy]:
++    """
++    Return the active financial policy for a tenant.
++
++    Preference order:
++    1. active policy tied to supplied SSR version
++    2. latest active general policy for the date
++    3. None
++    """
++    effective_date = on_date or datetime.date.today()
++
++    qs = FinancialPolicy.objects.filter(
++        tenant_id=tenant_id,
++        is_active=True,
++        effective_from__lte=effective_date,
++    ).filter(
++        Q(effective_to__isnull=True) | Q(effective_to__gte=effective_date)
++    )
++
++    if ssr_version_id:
++        version_policy = qs.filter(ssr_version_id=ssr_version_id).order_by(
++            "-effective_from"
++        ).first()
++        if version_policy:
++            return version_policy
++
++    return qs.filter(ssr_version__isnull=True).order_by("-effective_from").first() or qs.order_by(
++        "-effective_from"
++    ).first()
++
++
++def get_default_rates() -> dict[str, Decimal]:
++    """Safe fallback rates when no FinancialPolicy has been configured."""
++    return {
++        "earnest_money_rate": Decimal("0.0100"),
++        "security_deposit_rate": Decimal("0.0500"),
++        "labour_cess_rate": Decimal("0.0100"),
++        "gst_rate": Decimal("0.1800"),
++        "contingency_rate": Decimal("0.0300"),
++        "royalty_rate": Decimal("0.0500"),
++        "tds_rate": Decimal("0.0200"),
++        "retention_rate": Decimal("0.0500"),
++    }
+diff --git a/backend/apps/core/exceptions.py b/backend/apps/core/exceptions.py
+new file mode 100644
+--- /dev/null
++++ b/backend/apps/core/exceptions.py
+@@
++"""
++apps/core/exceptions.py
++
++Central DRF exception handler.
++"""
++
++from __future__ import annotations
++
++import logging
++
++from rest_framework.views import exception_handler
++from rest_framework.response import Response
++from rest_framework import status
++
++logger = logging.getLogger(__name__)
++
++
++def custom_exception_handler(exc, context):
++    """
++    Wrap DRF exceptions in the project's standard response shape.
++
++    Keeps DRF's status codes, but returns:
++      {success: false, error: str, detail: ...}
++    """
++    response = exception_handler(exc, context)
++
++    if response is not None:
++        detail = response.data
++        message = None
++
++        if isinstance(detail, dict):
++            raw_detail = detail.get("detail") or detail.get("error")
++            message = str(raw_detail) if raw_detail else "Request failed"
++        else:
++            message = str(detail)
++
++        response.data = {
++            "success": False,
++            "error": message,
++            "detail": detail,
++        }
++        return response
++
++    view = context.get("view") if isinstance(context, dict) else None
++    logger.exception(
++        "Unhandled API exception in %s: %s",
++        view.__class__.__name__ if view else "unknown view",
++        str(exc)[:500],
++    )
++    return Response(
++        {
++            "success": False,
++            "error": "Internal server error",
++            "detail": {},
++        },
++        status=status.HTTP_500_INTERNAL_SERVER_ERROR,
++    )
+diff --git a/backend/apps/core/validators.py b/backend/apps/core/validators.py
+new file mode 100644
+--- /dev/null
++++ b/backend/apps/core/validators.py
+@@
++"""
++apps/core/validators.py
++
++Shared decimal/financial validators.
++"""
++
++from __future__ import annotations
++
++from decimal import Decimal
++from typing import Any, Optional
++
++from django.core.exceptions import ValidationError
++
++from apps.core.sanitization import to_decimal
++
++
++def validate_positive_decimal(value: Any, field_name: str = "value") -> Decimal:
++    dec = to_decimal(value)
++    if dec is None:
++        raise ValidationError(f"{field_name} must be a valid number")
++    if dec < Decimal("0"):
++        raise ValidationError(f"{field_name} cannot be negative")
++    return dec
++
++
++def validate_quantity(value: Any) -> Decimal:
++    dec = validate_positive_decimal(value, "quantity")
++    if dec == 0:
++        raise ValidationError("quantity must be greater than zero")
++    return dec
++
++
++def validate_rate(value: Any) -> Decimal:
++    dec = validate_positive_decimal(value, "rate")
++    return dec
++
++
++def validate_amount_consistency(
++    quantity: Any,
++    rate: Any,
++    amount: Any,
++    tolerance: Decimal = Decimal("0.01"),
++) -> bool:
++    qty = validate_quantity(quantity)
++    rt = validate_rate(rate)
++    amt = validate_positive_decimal(amount, "amount")
++
++    expected = qty * rt
++    if abs(expected - amt) > tolerance:
++        raise ValidationError(
++            f"Amount mismatch: quantity × rate = {expected}, but amount = {amt}"
++        )
++    return True
++
++
++def validate_rate_deviation(
++    proposed_rate: Any,
++    reference_rate: Any,
++    allowed_percent: Decimal = Decimal("5.00"),
++) -> bool:
++    proposed = validate_rate(proposed_rate)
++    reference = validate_rate(reference_rate)
++
++    if reference == 0:
++        return True
++
++    deviation = abs((proposed - reference) / reference) * Decimal("100")
++    if deviation > allowed_percent:
++        raise ValidationError(
++            f"Rate deviation {deviation:.2f}% exceeds allowed {allowed_percent}%"
++        )
++    return True
+diff --git a/backend/apps/ssr/utils.py b/backend/apps/ssr/utils.py
+new file mode 100644
+--- /dev/null
++++ b/backend/apps/ssr/utils.py
+@@
++"""
++apps/ssr/utils.py
++
++Compatibility wrappers for older SSR services.
++Prefer apps.core.sanitization in new code.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import re
++from decimal import Decimal
++from typing import Any
++
++from apps.core.sanitization import clean_text, to_decimal
++
++
++def safe_decimal(value: Any) -> Decimal | None:
++    return to_decimal(value)
++
++
++def normalize_label(value: Any) -> str:
++    text = clean_text(value).lower()
++    text = re.sub(r"[^a-z0-9]+", "_", text)
++    text = re.sub(r"_+", "_", text).strip("_")
++    return text or "column"
++
++
++def make_json_safe(value: Any) -> Any:
++    if isinstance(value, Decimal):
++        return str(value)
++    if isinstance(value, dict):
++        return {str(k): make_json_safe(v) for k, v in value.items()}
++    if isinstance(value, (list, tuple, set)):
++        return [make_json_safe(v) for v in value]
++    return value
++
++
++def make_hash(value: Any) -> str:
++    payload = json.dumps(make_json_safe(value), sort_keys=True, ensure_ascii=False)
++    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+diff --git a/backend/apps/tenant/models.py b/backend/apps/tenant/models.py
+new file mode 100644
+--- /dev/null
++++ b/backend/apps/tenant/models.py
+@@
++"""
++apps/tenant/models.py
++
++Backward-compatible shim for older tests/imports.
++The real tenant model is apps.core.models.Client.
++"""
++
++from apps.core.models import Client as Tenant
++
++__all__ = ["Tenant"]

@@ -1,0 +1,25 @@
+version: "3.9"
+
+services:
+  api:
+    environment:
+      DEBUG: "True"
+      SECRET_KEY: "dev-only-insecure-key-do-not-use-in-production"
+    volumes:
+      - .:/app
+    command: >
+      python manage.py runserver 0.0.0.0:8000
+
+  celery-default:
+    environment:
+      DEBUG: "True"
+      SECRET_KEY: "dev-only-insecure-key-do-not-use-in-production"
+    volumes:
+      - .:/app
+
+  celery-ingestion:
+    environment:
+      DEBUG: "True"
+      SECRET_KEY: "dev-only-insecure-key-do-not-use-in-production"
+    volumes:
+      - .:/app
